@@ -236,20 +236,70 @@ local canFiles = type(toAsset) == "function" and type(writefile) == "function"
 local FOLDER = "OudTrailer"
 local VERSION = "20f4e466"
 
-local function asset(name)
+-- Executors differ in how they hand files to the game, so there are several ways to do it.
+-- The first one the game really shows is used for everything.
+local WAYS = {
+	{ tag = "folder", dir = FOLDER .. "/" },
+	{ tag = "main", dir = "" },
+	{ tag = "wait", dir = "", pause = 1.2 },
+	{ tag = "flag", dir = "", flag = true },
+	{ tag = "rename", dir = "", ext = "png" },
+}
+local way = WAYS[1]
+local RUN = tostring(math.floor(os.clock() * 1000) % 1000000)
+
+local function pathOf(name, try)
 	local a = ART[name]
-	if not canFiles or not a then return nil end
+	local ext = (a.ext == "jpg" and way.ext) or a.ext
+	-- a retry gets a new file name, because the game remembers links that failed
+	return way.dir .. "Oud_" .. VERSION .. "_" .. name .. (try and ("_" .. way.tag .. RUN .. try) or "") .. "." .. ext
+end
+
+local function save(name, try)
+	local path, a = pathOf(name, try), ART[name]
+	local have = false
+	pcall(function() have = isfile(path) and #readfile(path) == a.size end)
+	if not have then
+		if way.dir ~= "" then pcall(function() if not isfolder(FOLDER) then makefolder(FOLDER) end end) end
+		writefile(path, decode(a.data))
+	end
+	return path
+end
+
+local extra = {}                                           -- retry files, removed at the end
+local function link(name, try)                             -- always asked right before it is used
+	if not canFiles or not ART[name] then return nil end
 	local ok, id = pcall(function()
-		local path = FOLDER .. "/" .. VERSION .. "_" .. name .. "." .. a.ext
-		local have = false
-		pcall(function() have = isfile(path) and #readfile(path) == a.size end)
-		if not have then
-			pcall(function() if not isfolder(FOLDER) then makefolder(FOLDER) end end)
-			writefile(path, decode(a.data))
-		end
+		local path = save(name, try)
+		if try then table.insert(extra, path) end
+		if way.pause and try then task.wait(way.pause) end
+		if way.flag then return toAsset(path, true) end
 		return toAsset(path)
 	end)
-	return ok and type(id) == "string" and id ~= "" and id or nil
+	return ok and type(id) == "string" and id ~= "" and id or nil, not ok and tostring(id) or nil
+end
+
+-- gives each label its picture and waits until the game has it; whatever failed is tried again
+local function fill(list, limit)
+	local left = list
+	for try = 0, 2 do
+		for i, e in ipairs(left) do
+			e.obj.Image = link(e.name, try > 0 and try or nil) or ""
+			if i % 4 == 0 then task.wait() end
+		end
+		local objs = {}
+		for _, e in ipairs(left) do table.insert(objs, e.obj) end
+		task.spawn(function() pcall(function() ContentProvider:PreloadAsync(objs) end) end)
+		local t0, missing = os.clock(), {}
+		repeat
+			missing = {}
+			for _, e in ipairs(left) do if not e.obj.IsLoaded then table.insert(missing, e) end end
+			if #missing > 0 then task.wait() end
+		until #missing == 0 or os.clock() - t0 > limit
+		left = missing
+		if #left == 0 then return true end
+	end
+	return false
 end
 
 local seen = false
@@ -304,46 +354,67 @@ local bar = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = Colo
 root.BackgroundTransparency = 0
 gui.Enabled = true
 
--- unpack everything, a little per frame so the game never freezes
-local IDS, haveArt = {}, true
-do
+local function tiny()                                      -- 2 px and almost invisible: makes the game load a picture
+	return new("ImageLabel", { Image = "", Size = UDim2.fromOffset(2, 2), BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 0.98, ZIndex = 1, Parent = root })
+end
+
+local haveArt, report = false, {}
+if not canFiles then
+	table.insert(report, "no writefile/getcustomasset")
+else
+	for n, w in ipairs(WAYS) do                              -- find a way this executor can show pictures
+		way = w
+		local good = true
+		for _, name in ipairs({ "A00", "K" }) do
+			local o = tiny()
+			local id, err = link(name, "t")
+			o.Image = id or ""
+			local t0 = os.clock()
+			while id and not o.IsLoaded and os.clock() - t0 < 2.5 do task.wait() end
+			local shown = id and o.IsLoaded
+			o:Destroy()
+			if not shown then
+				good = false
+				local size = "?"
+				pcall(function() size = #readfile(pathOf(name, "t")) == ART[name].size and "ok" or "bad" end)
+				table.insert(report, w.tag .. ":" .. (err and "error " .. string.sub(err, -40) or name .. " file " .. size))
+				break
+			end
+		end
+		bar.Size = UDim2.fromScale(0.1 * n / #WAYS, 1)
+		if good then haveArt = true break end
+	end
+end
+if haveArt then                                            -- unpack the rest, a little per frame so the game never freezes
+	print("[Oud] pictures ok (" .. way.tag .. ")")
 	local total, done, tick0 = 0, 0, os.clock()
 	for _ in pairs(ART) do total += 1 end
 	for name in pairs(ART) do
-		IDS[name] = asset(name)
-		if name ~= "sound" and not IDS[name] then haveArt = false break end
+		pcall(save, name)
 		done += 1
 		if os.clock() - tick0 > 0.012 then
-			bar.Size = UDim2.fromScale(done / total, 1)
+			bar.Size = UDim2.fromScale(0.1 + 0.7 * done / total, 1)
 			task.wait()
 			tick0 = os.clock()
 		end
 	end
-	if canFiles and not IDS.sound then IDS.sound = asset("sound") end
-	bar.Size = UDim2.fromScale(1, 1)
-	if not haveArt then
-		warn("[Oud] this executor can't save pictures (needs writefile + getcustomasset), showing the short text version")
-	else
-		-- make sure the game can really display them before relying on them
-		local probes = {}
-		for i, n in ipairs({ "A00", "bgE", "K" }) do
-			probes[i] = new("ImageLabel", { Image = IDS[n], Size = UDim2.fromOffset(8, 8), BackgroundTransparency = 1, ImageTransparency = 0.9, ZIndex = 1, Parent = root })
-		end
-		task.spawn(function() pcall(function() ContentProvider:PreloadAsync(probes) end) end)
-		local t0, good = os.clock(), false
-		repeat
-			task.wait()
-			good = true
-			for _, p in ipairs(probes) do good = good and p.IsLoaded end
-		until good or os.clock() - t0 > 8
-		for _, p in ipairs(probes) do p:Destroy() end
-		if not good then
-			haveArt = false
-			warn("[Oud] the pictures were saved but the game did not load them, showing the short text version. id: " .. tostring(IDS.A00))
-		else
-			print("[Oud] pictures ok")
-		end
-	end
+else
+	-- what else this executor could use, so the script can be adapted to it
+	local who, draws, pixels = "?", false, "no"
+	pcall(function() who = table.concat({ identifyexecutor() }, " ") end)
+	pcall(function()
+		local d = Drawing.new("Image")
+		d.Data = decode(ART.K.data)
+		draws = true
+		d:Remove()
+	end)
+	local ok, err = pcall(function()
+		local e = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(4, 4) })
+		e:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(4, 4), buffer.create(64))
+		e:Destroy()
+	end)
+	pixels = ok and "yes" or "no"
+	warn("[Oud] no pictures on " .. who .. " | drawing " .. (draws and "yes" or "no") .. " | pixels " .. pixels .. " | " .. table.concat(report, ", ") .. (ok and "" or " | " .. string.sub(tostring(err), 1, 80)))
 end
 
 -- 16:9 canvas that fills the screen, and on tall phones still shows both logos
@@ -375,9 +446,9 @@ end
 local function image(name, parent, box, z)
 	local o = new("ImageLabel", {
 		Name = name, Position = UDim2.fromScale(box[1], box[2]), Size = UDim2.fromScale(box[3], box[4]),
-		BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 1, Image = IDS[name], ZIndex = z, Parent = parent,
+		BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 1, ZIndex = z, Parent = parent,
 	})
-	local l = { obj = o, prop = { "ImageTransparency" }, alpha = 0, box = box }
+	local l = { obj = o, prop = { "ImageTransparency" }, alpha = 0, box = box, art = name }
 	table.insert(layers, l)
 	return l
 end
@@ -397,18 +468,21 @@ end
 -- each shot is a row of real frames. Two neighbours are always lined up with the camera
 -- and blended, so a few frames per second still look like smooth motion
 local function makeShot(name, t0, len)
-	local S = { name = name, t0 = t0, len = len, labels = {}, data = SHOT[name] }
+	local S = { name = name, t0 = t0, len = len, labels = {}, want = {}, data = SHOT[name] }
 	S.holder = new("Frame", { Name = name, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1, Parent = stage })
 	local names = {}
 	for _, f in ipairs(S.data.keys) do table.insert(names, string.format("%s%02d", name, f)) end
 	for i, n in ipairs(names) do
 		S.labels[i] = new("ImageLabel", {
-			Name = n, Image = IDS[n], BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 0.98,
+			Name = n, BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 0.98,
 			Size = UDim2.fromOffset(2, 2), Visible = false, ZIndex = 1, Parent = S.holder,
 		})
+		S.want[i] = { obj = S.labels[i], name = n }
 	end
 	if S.data.mark then
-		S.mark = new("ImageLabel", { Name = "mark", Image = IDS[S.data.mark], BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 1, ZIndex = 5, Parent = S.holder })
+		S.mark = new("ImageLabel", { Name = "mark", BackgroundTransparency = 1, BorderSizePixel = 0, ImageTransparency = 1, ZIndex = 5, Image = "", Parent = S.holder })
+		S.markLoad = tiny()
+		table.insert(S.want, 1, { obj = S.markLoad, name = S.data.mark })
 	end
 	return S
 end
@@ -418,7 +492,7 @@ local function loadShot(S, now)                       -- called ahead of time, s
 	S.loading = true
 	for _, o in ipairs(S.labels) do o.Visible = true end -- 2 px and almost invisible: makes the game load them
 	local function go()
-		pcall(function() ContentProvider:PreloadAsync(S.labels) end)
+		fill(S.want, 3)
 		S.ready = true
 	end
 	if now then go() else task.spawn(go) end
@@ -444,6 +518,10 @@ local function drawShot(S, t)
 	local i = 1
 	while i < #keys and keys[i + 1] <= f do i += 1 end
 	local a = i < #keys and (f - keys[i]) / (keys[i + 1] - keys[i]) or 0
+	-- a picture that isn't there yet is skipped, its neighbour stays up instead
+	local n0 = i
+	while i > 1 and not S.labels[i].IsLoaded do i -= 1 end
+	if i ~= n0 or (i < #keys and not S.labels[i + 1].IsLoaded) then a = 0 end
 	local v = at(d.tab, f / 4)
 	local path = d.path and at(d.path, f / 4)
 	for n, o in ipairs(S.labels) do
@@ -464,6 +542,7 @@ local function drawShot(S, t)
 		end
 	end
 	if S.mark then
+		if S.markLoad.IsLoaded and S.mark.Image ~= S.markLoad.Image then S.mark.Image = S.markLoad.Image end
 		local q, b = at(d.tab, 12), d.markBox
 		local k = v[3] / q[3]
 		show(S.mark, v[1] + k * (b[1] - q[1]), v[2] + k * (b[2] - q[2]), k * b[3], k * b[4], 1, 5)
@@ -533,8 +612,8 @@ if haveArt then
 end
 
 local sound
-if CONFIG.Sound and IDS.sound then
-	sound = new("Sound", { Name = "OudTrailerSound", SoundId = IDS.sound, Volume = CONFIG.Volume, Parent = gui })
+if CONFIG.Sound and haveArt then
+	sound = new("Sound", { Name = "OudTrailerSound", Volume = CONFIG.Volume, Parent = gui })
 end
 
 ---------------------------------------------------------------- timeline
@@ -650,19 +729,34 @@ if CONFIG.ClickToSkip then
 	b.Activated:Connect(function() if not skipAt then skipAt = clock end end)
 end
 
--- load every picture before the first frame (gives up after 8 s so it can never hang)
+-- load every picture before the first frame (gives up after 20 s so it can never hang)
 if haveArt then
 	local ready = false
 	task.spawn(function()
-		local list = { sound }
-		for _, l in ipairs(layers) do table.insert(list, l.obj) end
-		pcall(function() ContentProvider:PreloadAsync(list) end)
+		if sound then
+			for try = 0, 1 do
+				sound.SoundId = link("sound", try > 0 and try or nil) or ""
+				local t0 = os.clock()
+				while not sound.IsLoaded and os.clock() - t0 < 2.5 do task.wait() end
+				if sound.IsLoaded then break end
+			end
+		end
+		local list, first = {}, {}
+		for _, l in ipairs(layers) do
+			if l.art and not first[l.art] then
+				first[l.art] = tiny()                          -- stays on screen so the picture stays in memory
+				table.insert(list, { obj = first[l.art], name = l.art })
+			end
+		end
+		fill(list, 3)
+		for _, l in ipairs(layers) do if l.art then l.obj.Image = first[l.art].Image end end
+		bar.Size = UDim2.fromScale(0.9, 1)
 		loadShot(SHOTS[1], true)
 		loadShot(SHOTS[2], true)
 		ready = true
 	end)
 	local t0 = os.clock()
-	while not ready and os.clock() - t0 < 8 do task.wait() end
+	while not ready and os.clock() - t0 < 20 do task.wait() end
 end
 
 fit()
@@ -707,6 +801,7 @@ end
 
 if stopped then return false end -- the script was run again, the new one takes over
 gui:Destroy()
+for _, p in ipairs(extra) do pcall(delfile, p) end
 env.__OudTrailerStop = nil
 return true
 end
